@@ -1,0 +1,24 @@
+name: Refresh homepage publications
+
+on:
+  schedule:
+    - cron: '2-59/5 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/refresh.yml']
+
+permissions: {}
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ask the homepage to check its public feeds
+        run: |
+          curl --fail --silent --show-error --max-time 35 \
+            --retry 1 --retry-max-time 60 \
+            --header 'Accept: application/json' \
+            https://alanboulhimez.com/api/refresh-publications \
+            | jq --exit-status 'type == "object"'
