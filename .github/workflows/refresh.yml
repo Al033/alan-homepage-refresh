@@ -16,9 +16,14 @@ jobs:
     timeout-minutes: 2
     steps:
       - name: Ask the homepage to check its public feeds
+        shell: bash
         run: |
-          curl --fail --silent --show-error --max-time 35 \
-            --retry 1 --retry-max-time 60 \
+          curl --fail-with-body --silent --show-error --max-time 90 \
             --header 'Accept: application/json' \
             https://alanboulhimez.com/api/refresh-publications \
-            | jq --exit-status 'type == "object"'
+            | jq --compact-output --exit-status '
+                {state, checks}
+                | if (.state == "current" or .state == "deferred" or .state == "checking")
+                  then .
+                  else error("Homepage refresh failed: " + tojson)
+                  end'
