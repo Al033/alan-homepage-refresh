@@ -46,6 +46,28 @@ def created(post_id):
     return datetime.fromtimestamp(((post_id >> 22) + 1288834974657) / 1000, timezone.utc)
 
 
+SHORTLINK = re.compile(r'(?:^|\s+)https://t\.co/[A-Za-z0-9]+$')
+
+
+def visible_text(row, text):
+    """Keep links in the author's text, omit X's redundant media link."""
+    match = SHORTLINK.search(text)
+    if not match:
+        return text
+    media = row.get('attachments') or {}
+    links = (row.get('entities') or {}).get('urls', [])
+    if not isinstance(media, dict) or not isinstance(links, list):
+        return text
+    url = match[0].strip()
+    link = next((l for l in links if isinstance(l, dict) and l.get('url') == url), {})
+    target = link.get('expanded_url') or ''
+    if (link.get('media_key') or
+            re.fullmatch(r'https://(?:twitter|x)\.com/[^/]+/status/' + row['id'] + r'/(photo|video)/[0-9]+', target)
+            or (media.get('media_keys') and not target)):
+        return text[:match.start()].rstrip() or 'View media on X'
+    return text
+
+
 def timeline(token, since, now):
     require(now < STOP, 'X free credit deadline reached.')
     balance = x_get('/2/usage/credits', token).get('data')
@@ -55,7 +77,7 @@ def timeline(token, since, now):
             and free >= 1 and paid == 0 and total == free,
             'Free-only X budget cannot be verified. Timeline skipped.')
     query = urlencode({'exclude': 'replies,retweets', 'max_results': 5, 'since_id': since,
-                       'tweet.fields': 'author_id,created_at,referenced_tweets,in_reply_to_user_id,note_tweet'})
+                       'tweet.fields': 'author_id,created_at,referenced_tweets,in_reply_to_user_id,note_tweet,attachments,entities,display_text_range'})
     data = x_get(f'/2/users/{AUTHOR}/tweets?{query}', token)
     rows, meta = data.get('data', []), data.get('meta')
     require(not data.get('errors') and not data.get('error') and isinstance(rows, list) and len(rows) <= 5
@@ -78,7 +100,7 @@ def timeline(token, since, now):
                     and isinstance(text, str) and text.strip(), 'Invalid X date or post text.')
         except (KeyError, AttributeError, TypeError, ValueError):
             raise PublishError('Malformed post fields.') from None
-        text = text.strip()
+        text = visible_text(row, text.strip())
         if len(text) > 2500:
             text = text[:2499].rstrip() + '…'
         posts[int(ident)] = {'url': PREFIX + ident, 'text': text, 'date': dt.astimezone(timezone.utc).date().isoformat()}
@@ -137,11 +159,19 @@ def publish(key, saved, etag, updates, get):
         check_snapshot(saved, etag)
         old = post_id(saved['posts'][0])
         newer = {post_id(p): p for p in updates if post_id(p) > old}
-        if not newer:
+        lead = saved['posts'][0]
+        # Only change an existing lead to remove a verified X media suffix.
+        # An older record can never replace a concurrent update.
+        cleaned = next((p for p in updates if post_id(p) == old and p['date'] == lead['date']
+                        and p['text'] != lead['text']
+                        and p['text'] == SHORTLINK.sub('', lead['text']).rstrip()), None)
+        if not newer and not cleaned:
+            print('No change needed. No write performed.')
             return saved
+        prior = [cleaned or lead] + saved['posts'][1:]
         require(key, 'Direct publishing needs HOMEPAGE_FEED_KEY.')
         merged = {'edition': saved['edition'], 'posts':
-                  ([newer[i] for i in sorted(newer, reverse=True)] + saved['posts'])[:2]}
+                  ([newer[i] for i in sorted(newer, reverse=True)] + prior)[:2]}
         code = put(key, etag, merged)
         require(code in (200, 412, None), f'Publishing returned HTTP {code}.')
         saved, etag = snapshot(get)

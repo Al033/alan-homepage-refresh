@@ -1,10 +1,12 @@
 import json
 import os
-import publisher
-from publisher import post_id, PublishError
 import time
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPSConnection
+from pathlib import Path
+
+import publisher
+from publisher import post_id, PublishError
 
 hour = timedelta(hours=1)
 status_path = "/api/publication-refresh-status"
@@ -72,9 +74,9 @@ posts, edition = checks["posts"], checks["edition"]
 now = datetime.now(timezone.utc)
 start = data["started"]
 # A storage error can return previous checks with a new start time.
-if (edition["status"] != "ok" or edition["verifiedAt"] != start or
-        not timedelta(0) <= now - instant(start) < hour):
-    fail("Newsletter check failed or the result belongs to an earlier refresh.")
+# An unavailable newsletter must not block an independent, conditional X write.
+newsletter_ok = (edition.get("status") == "ok" and edition.get("verifiedAt") == start and
+                 timedelta(0) <= now - instant(start) < hour)
 
 # The site can serve built-in examples on read errors. Check storage
 # even when both providers report success.
@@ -90,7 +92,6 @@ print(f"Latest persisted post {latest['url']}")
 
 # After checkout, compare the record on main to the pinned revision before an
 # owner fallback. An old rerun cannot reintroduce an updated or withdrawn post.
-from pathlib import Path
 expected = json.loads(Path(__file__).with_name("latest-post.json").read_text())
 expected_id = post_id(expected)
 confirmed = instant(expected["confirmedAt"])
@@ -100,28 +101,33 @@ if elapsed < timedelta(0):
 key = os.getenv("HOMEPAGE_FEED_KEY")
 token = os.getenv("HOMEPAGE_X_API_TOKEN")
 official = owner = False
-api_issue = None
 if token or key:
     try:
         publisher.check_snapshot(saved, etag)
         updates = []
         if token:
             try:
-                updates = publisher.timeline(token, published_id, now)
+                # Recheck a lead that may still display an old raw media URL.
+                cursor = published_id
+                if publisher.SHORTLINK.search(latest['text']):
+                    cursor -= 1
+                updates = publisher.timeline(token, cursor, now)
                 official = True
-                print(f"Official X timeline checked. {len(updates)} new original(s) selected.")
+                count = sum(post_id(item) > published_id for item in updates)
+                print(f"Official X timeline checked. {count} new original(s) selected.")
                 for item in updates:
                     print("X returned " + item["url"])
             except PublishError as error:
-                api_issue = str(error)
-                print(f"::warning::{api_issue}")
-        if key and elapsed < 48 * hour and not official and published_id <= expected_id:
+                print(f"::warning::{error}")
+        if (key and elapsed < 48 * hour and published_id <= expected_id
+                and (not official or (published_id < expected_id and not updates))):
             code, current, _ = get("/Al033/alan-homepage-refresh/main/latest-post.json", "raw.githubusercontent.com")
             if (code == 200 and current == expected and publisher.created(expected_id) <= confirmed
                     and publisher.created(expected_id).date().isoformat() == expected["date"]
                     and len(expected["text"]) <= 2500):
                 updates = [{k: expected[k] for k in ("url", "date", "text")}]
                 owner = True
+                official = False
         saved = publisher.publish(key, saved, etag, updates, get)
         published_id = post_id(saved["posts"][0])
         if owner:
@@ -130,6 +136,8 @@ if token or key:
         print("Verified live lead " + saved["posts"][0]["url"])
     except PublishError as error:
         fail(str(error))
+if not newsletter_ok:
+    fail("Newsletter check failed or the result belongs to an earlier refresh.")
 behind = published_id < expected_id and elapsed < 48 * hour
 if official and not behind:
     if posts.get("writeError") or status not in (200, 202, 503) or state not in ("current", "deferred", "retry"):
@@ -157,7 +165,7 @@ if status == 200 and state == "current" and posts["status"] == "ok" and posts["v
 
 # A provider may defer recovery beyond the site's 24-hour grace period.
 # Bound the exception and require a stored feed and a live retry deadline.
-verified = instant(posts["verifiedAt"])
+verified = instant(posts.get("verifiedAt"))
 age = now - verified
 deferred = status in (200, 202) and state == "deferred"
 expired = status == 503 and state == "retry" and age >= 24 * hour

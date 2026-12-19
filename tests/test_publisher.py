@@ -170,3 +170,17 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(kwargs["headers"]["X-Homepage-Feed-Key"], TOKEN)
         self.assertEqual(kwargs["headers"]["If-Match"], '"one"')
         self.assertNotIn(TOKEN.encode(), kwargs["body"])
+
+    @patch.object(publisher, "put", return_value=200)
+    def test_only_confirmed_media_suffix_can_be_removed(self, put):
+        url = "https://t.co/a12B"
+        old = {**self.new, "text": TEXT + " " + url}
+        media = row(attachments={"media_keys": ["123"]}, entities={"urls": [
+            {"url": url, "expanded_url": PREFIX + str(ID) + "/video/1"}]})
+        self.assertEqual(publisher.visible_text(media, old["text"]), TEXT)
+        self.assertEqual(publisher.visible_text(row(), old["text"]), old["text"])
+        before = dict(self.after, posts=[old, self.before["posts"][0]])
+        result = publisher.publish(TOKEN, before, '"one"', [self.new], lambda path: (200, self.after, '"two"'))
+        self.assertEqual(result, self.after)
+        self.assertEqual(publisher.publish(TOKEN, self.after, '"two"', [old], None), self.after)
+        put.assert_called_once()
