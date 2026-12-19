@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/refresh.yml']
+    paths: ['.github/workflows/refresh.yml', 'latest-post.json']
 
 permissions: {}
 
@@ -37,8 +37,8 @@ jobs:
           def fail(reason):
               raise SystemExit(f"::error::{reason}")
 
-          def get(path):
-              conn = HTTPSConnection("alanboulhimez.com", timeout=80 if path == refresh_path else 10)
+          def get(path, host="alanboulhimez.com"):
+              conn = HTTPSConnection(host, timeout=80 if path == refresh_path else 10)
               try:
                   conn.request("GET", path, headers={"Accept": "application/json", "User-Agent": "alan-homepage-refresh"})
                   response = conn.getresponse()
@@ -69,7 +69,7 @@ jobs:
               if status == 200 and data["state"] == "current":
                   return posts.get("status") == "ok" and posts.get("verifiedAt") == start
               return (status, data["state"]) in ((200, "deferred"), (503, "retry")) and (
-                  posts.get("status") == "rate-limited" and deadline(posts) > now
+                  posts.get("status") in ("rate-limited", "lagging") and deadline(posts) > now
               )
 
           def refresh():
@@ -100,31 +100,63 @@ jobs:
                   not timedelta(0) <= now - instant(start) < hour):
               fail("Newsletter check failed or the result belongs to an earlier refresh.")
 
+          # The site can serve built-in examples on read errors. Check storage
+          # even when both providers report success.
+          code, saved, etag = get("/api/home-feed")
+          if code != 200 or not etag or etag.strip('"') == "home-seed-v1":
+              fail("No persisted publication feed is available.")
+
+          def post_id(post):
+              match = re.fullmatch(r"https://x\.com/AlanBoulhimez/status/([1-9]\d{0,19})", post["url"])
+              if not match or not post["text"].strip():
+                  fail("Invalid public X post.")
+              return int(match[1])
+
+          latest = saved["posts"][0]
+          published_id = post_id(latest)
+          if not saved["edition"]["url"].startswith("https://www.linkedin.com/pulse/"):
+              fail("Stored newsletter missing.")
+          print(f"Latest persisted post {latest['url']}")
+
+          # Compare the exact revision that triggered this job. This file is data,
+          # never executable, and requires no repository permissions.
+          revision = os.environ.get("GITHUB_SHA", "main")
+          path = f"/Al033/alan-homepage-refresh/{revision}/latest-post.json"
+          code, expected, _ = get(path, "raw.githubusercontent.com")
+          if code != 200:
+              fail("Unable to read the confirmed post record.")
+          expected_id = post_id(expected)
+          elapsed = now - instant(expected["confirmedAt"])
+          if elapsed < timedelta(0):
+              fail("Post confirmation is in the future.")
+          behind = published_id < expected_id and elapsed < 48 * hour
+          if behind:
+              print(f"::warning::Homepage is behind confirmed post {expected['url']}.")
+          elif published_id >= expected_id:
+              print("Saved feed includes the confirmed post or a newer one.")
+
           if status == 200 and state == "current" and posts["status"] == "ok" and posts["verifiedAt"] == start:
-              print("Both feeds verified.")
+              if behind and elapsed >= 24 * hour:
+                  fail("Provider reports success but the confirmed post is still missing after one day.")
+              if not behind:
+                  print("Both providers and saved feed verified.")
               raise SystemExit(0)
 
-          # The service returns 503 once a verified copy is 24 hours old, even if
-          # the provider explicitly asked it to wait. Allow at most one more day.
+          # A provider may defer recovery beyond the site's 24-hour grace period.
+          # Bound the exception and require a stored feed and a live retry deadline.
           verified = instant(posts["verifiedAt"])
           age = now - verified
           deferred = status in (200, 202) and state == "deferred"
           expired = status == 503 and state == "retry" and age >= 24 * hour
-          if not (deferred or expired) or posts["status"] != "rate-limited":
+          throttled = posts["status"] == "rate-limited"
+          lagging = posts["status"] == "lagging" and posts.get("source") == "owner"
+          if not (deferred or expired) or not (throttled or lagging) or posts.get("writeError"):
               fail("Unexpected homepage or X refresh failure.")
           if not timedelta(0) <= age < 48 * hour:
               fail("X has no valid verification within 48 hours.")
           retry = deadline(posts)
           if not now < retry <= now + 24 * hour:
               fail("X cooldown is expired or exceeds one day.")
-
-          # HTML falls back to built-in examples on read errors. Check storage directly.
-          code, saved, etag = get("/api/home-feed")
-          if code != 200 or not etag or etag.strip('"') == "home-seed-v1":
-              fail("No persisted publication feed is available.")
-          latest = saved["posts"][0]
-          if (not re.fullmatch(r"https://x\.com/AlanBoulhimez/status/[1-9]\d*", latest["url"])
-                  or not latest["text"].strip() or not saved["edition"]["url"].startswith("https://www.linkedin.com/pulse/")):
-              fail("Stored post or newsletter missing.")
-          print(f"::warning::X rate limited. Verified {verified.isoformat()}. Retry after {retry.isoformat()}. "
-                f"Newsletter OK. Last saved post {latest['url']}.")
+          reason = "rate limited" if throttled else "behind confirmed content"
+          print(f"::warning::X provider {reason}. Verified {verified.isoformat()}. "
+                f"Retry after {retry.isoformat()}. Newsletter OK.")

@@ -1,26 +1,39 @@
-# alan-homepage-refresh
+# Homepage publication checks
 
-Checks the public X posts and LinkedIn newsletter on [alanboulhimez.com](https://alanboulhimez.com).
-The GitHub schedule requests one check per hour at minute 17 UTC. Homepage visits
-can also refresh these feeds. A scheduled run reuses a recent check if both
-sources are current or the X provider is still asking the site to wait.
+The hourly Actions job checks the X posts and LinkedIn newsletter on
+[alanboulhimez.com](https://alanboulhimez.com). Visits can also trigger
+updates. The job reuses a recent check unless a retry is due.
 
-## Reading the Actions log
+## Confirm a post
 
-- **Verified** means both feeds were checked successfully in the same refresh.
-- **Warning** means X is rate limited. The newsletter check must be successful,
-  the stored feed must be readable, and the last X verification must be less
-  than 48 hours old. The log shows the earliest retry time in UTC.
-- **Failure** means a check needs attention. This includes storage errors,
-  unexpected responses, missing verification and cooldowns that exceed the limits.
+The public `latest-post.json` records one verified original post. Update it
+only after checking the post on the author’s public profile. Use its exact
+canonical URL, UTC date, text and the time of the check in UTC. Omit private
+information and credentials. Keep the post ID in the URL as a string.
+Changing this file starts a check.
 
-The site reports HTTP 503 after 24 hours without successful X verification.
-The workflow permits up to one extra day only for the verified cooldown case.
-A warning does not guarantee that the latest post has appeared.
+The workflow compares the actual saved post ID with this record for 48 hours.
+The record is independent of the provider's success flag. When a confirmed
+post is missing, the log shows both links. After 24 hours, an apparently
+successful provider that still returns an older post fails the check. The
+48-hour window prevents an old confirmation from permanently overriding a
+later deletion. A compatible site release is required to import the record.
+The GitHub job alone cannot modify the site's storage.
 
-Check [refresh status](https://alanboulhimez.com/api/publication-refresh-status)
-and the [saved feed](https://alanboulhimez.com/api/home-feed) without starting
-a refresh. If a retry is due, use **Actions → Refresh homepage publications →
-Run workflow** on main. The site enforces the provider's retry time.
+## Read a result
+
+- A verified result requires both providers to report success for the same
+  refresh and a readable saved feed.
+- A warning identifies a provider cooldown or delayed publication.
+  The newsletter must still be verified. The site reports HTTP 503 when
+  verification reaches 24 hours. The workflow allows up to one additional day
+  only for a recognised delay with a valid retry time and saved content.
+- Storage errors, unrecognised failures and X verification ages of 48 hours
+  or more still fail the workflow.
+
+View [refresh status](https://alanboulhimez.com/api/publication-refresh-status)
+and the [saved feed](https://alanboulhimez.com/api/home-feed) without causing
+a provider request. After the retry deadline, a manual run on main can request
+a fresh check. The site enforces the provider cooldown.
 
 Run the offline checks with `python3 -m unittest discover -s tests`.

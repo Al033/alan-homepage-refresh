@@ -40,6 +40,8 @@ class RefreshTest(unittest.TestCase):
             "edition": {"url": "https://www.linkedin.com/pulse/newsletter"},
         }
 
+        self.expected = dict(self.saved["posts"][0], confirmedAt=self.now.isoformat())
+
     def result(self, status=503, state="retry", started=None):
         return response(status, {
             "state": state, "started": started or self.now.isoformat(), "finished": self.now.isoformat(),
@@ -51,7 +53,17 @@ class RefreshTest(unittest.TestCase):
         with patch("http.client.HTTPSConnection") as connect, patch("time.sleep"), \
                 patch.dict(os.environ, GITHUB_EVENT_NAME=event), redirect_stdout(output):
             conn = connect.return_value
-            conn.getresponse.side_effect = [*responses, response(200, self.saved, etag)]
+            site = iter([*responses, response(200, self.saved, etag)])
+            def endpoint():
+                path = conn.request.call_args.args[1]
+                if path.endswith("/latest-post.json"):
+                    self.assertEqual(connect.call_args.args[0], "raw.githubusercontent.com")
+                    return response(200, self.expected)
+                item = next(site)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+            conn.getresponse.side_effect = endpoint
             try:
                 exec(step, {})
             except SystemExit as exit_status:
@@ -60,7 +72,7 @@ class RefreshTest(unittest.TestCase):
             except (ValueError, KeyError, TypeError, IndexError, OSError):
                 return "fail"
             finally:
-                self.paths = [call.args[1] for call in conn.request.call_args_list]
+                self.paths = [call.args[1] for call in conn.request.call_args_list if call.args[1].startswith('/api/')]
                 self.assertLessEqual(self.paths.count(refresh_path), 1)
             return "warn" if "::warning::" in output.getvalue() else "pass"
 
@@ -105,18 +117,36 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(self.paths, [status_path, feed_path])
         self.posts = {"status": "ok", "verifiedAt": self.now.isoformat()}
         self.assertEqual(self.run_step(self.result(200, "current"), event="schedule"), "pass")
-        self.assertEqual(self.paths, [status_path])
+        self.assertEqual(self.paths, [status_path, feed_path])
 
     def test_retry_is_due(self):
         self.posts["retryAt"] = (self.now - timedelta(seconds=10)).timestamp() * 1000
         before = self.result()
         self.posts = {"status": "ok", "verifiedAt": self.now.isoformat()}
         self.assertEqual(self.run_step(before, self.result(200, "current"), event="schedule"), "pass")
-        self.assertEqual(self.paths, [status_path, refresh_path])
+        self.assertEqual(self.paths, [status_path, refresh_path, feed_path])
 
     def test_concurrent_refresh(self):
         busy = self.result(200, "checking")
         self.posts = {"status": "ok", "verifiedAt": self.now.isoformat()}
         self.assertEqual(self.run_step(busy, self.result(200, "current")), "pass")
-        self.assertEqual(self.paths, [refresh_path, status_path])
+        self.assertEqual(self.paths, [refresh_path, status_path, feed_path])
         self.assertEqual(self.run_step(*[busy] * 5), "fail")
+
+    def test_success_requires_persisted_content(self):
+        self.posts = {"status":"ok", "verifiedAt":self.now.isoformat()}
+        self.assertEqual(self.run_step(self.result(200,"current"), etag='"home-seed-v1"'), "fail")
+        self.expected["url"] = "https://x.com/AlanBoulhimez/status/2134193392796012647"
+        self.assertEqual(self.run_step(self.result(200,"current")), "warn")
+        self.expected["confirmedAt"] = (self.now - timedelta(hours=25)).isoformat()
+        self.assertEqual(self.run_step(self.result(200,"current")), "fail")
+        self.saved["posts"][0]["url"] = self.expected["url"]
+        self.assertEqual(self.run_step(self.result(200,"current")), "pass")
+
+    def test_lagging_requires_owner_confirmation(self):
+        self.posts.update(status="lagging",verifiedAt=self.now.isoformat())
+        self.assertEqual(self.run_step(self.result(202,"deferred")), "fail")
+        self.posts["source"] = "owner"
+        self.assertEqual(self.run_step(self.result(202,"deferred")), "warn")
+        self.posts["writeError"] = "storage unavailable"
+        self.assertEqual(self.run_step(self.result(202,"deferred")), "fail")
