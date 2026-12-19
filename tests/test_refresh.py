@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -13,7 +14,16 @@ from unittest.mock import Mock, patch
 workflow = Path(__file__).resolve().parents[1] / ".github/workflows/refresh.yml"
 source = workflow.read_text().split("shell: python3 {0}", 1)[1].split("run: |\n", 1)[1]
 step = compile(dedent(source), str(workflow), "exec")
-post = b'<a href="https://x.com/AlanBoulhimez/status/12345">View original post</a>'
+status_path = "/api/publication-refresh-status"
+refresh_path = "/api/refresh-publications"
+feed_path = "/api/home-feed"
+
+
+def response(code, data, etag=None):
+    result = Mock(status=code)
+    result.read.return_value = data if isinstance(data, bytes) else json.dumps(data).encode()
+    result.getheader.return_value = etag
+    return result
 
 
 class RefreshTest(unittest.TestCase):
@@ -25,56 +35,88 @@ class RefreshTest(unittest.TestCase):
             "retryAt": int((self.now + timedelta(minutes=30)).timestamp() * 1000),
         }
         self.edition = {"status": "ok", "verifiedAt": self.now.isoformat()}
+        self.saved = {
+            "posts": [{"url": "https://x.com/AlanBoulhimez/status/12345", "text": "Post", "date": "2026-12-06"}],
+            "edition": {"url": "https://www.linkedin.com/pulse/newsletter"},
+        }
 
-    def run_step(self, status=503, state="retry", page=post, raw=None):
-        checks = {"posts": self.posts, "edition": self.edition}
-        body = json.dumps({"state": state, "checks": checks}).encode() if raw is None else raw
-        api, home = Mock(status=status), Mock(status=200)
-        api.read.return_value, home.read.return_value = body, page
+    def result(self, status=503, state="retry", started=None):
+        return response(status, {
+            "state": state, "started": started or self.now.isoformat(), "finished": self.now.isoformat(),
+            "checks": {"posts": self.posts, "edition": self.edition},
+        })
+
+    def run_step(self, *responses, event="push", etag='"stored"'):
         output = io.StringIO()
-        with patch("http.client.HTTPSConnection") as connect, redirect_stdout(output):
+        with patch("http.client.HTTPSConnection") as connect, patch("time.sleep"), \
+                patch.dict(os.environ, GITHUB_EVENT_NAME=event), redirect_stdout(output):
             conn = connect.return_value
-            conn.getresponse.side_effect = [api, home]
+            conn.getresponse.side_effect = [*responses, response(200, self.saved, etag)]
             try:
                 exec(step, {})
             except SystemExit as exit_status:
                 if exit_status.code != 0:
                     return "fail"
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, IndexError, OSError):
                 return "fail"
-            paths = [call.args[1] for call in conn.request.call_args_list]
-            self.assertEqual(paths.count("/api/refresh-publications"), 1)
-            if "::warning::" in output.getvalue():
-                self.assertEqual(paths, ["/api/refresh-publications", "/"])
-                return "warn"
-            return "pass"
+            finally:
+                self.paths = [call.args[1] for call in conn.request.call_args_list]
+                self.assertLessEqual(self.paths.count(refresh_path), 1)
+            return "warn" if "::warning::" in output.getvalue() else "pass"
 
-    def test_throttled_with_a_public_post(self):
-        self.assertEqual(self.run_step(), "warn")
-        self.assertEqual(self.run_step(202, "deferred"), "warn")
+    def test_throttled_with_a_saved_post(self):
+        self.assertEqual(self.run_step(self.result()), "warn")
+        self.assertEqual(self.paths, [refresh_path, feed_path])
+        self.posts["verifiedAt"] = (self.now - timedelta(hours=3)).isoformat()
+        self.assertEqual(self.run_step(self.result(202, "deferred")), "warn")
+        self.assertEqual(self.run_step(self.result()), "fail")  # unexplained 503
 
-    def test_no_usable_cache(self):
-        self.assertEqual(self.run_step(page=b"no posts"), "fail")
-        del self.posts["verifiedAt"]
-        self.assertEqual(self.run_step(), "fail")
+    def test_storage_failures(self):
+        self.assertEqual(self.run_step(self.result(), etag='"home-seed-v1"'), "fail")
+        self.assertEqual(self.run_step(self.result(), etag=None), "fail")
+        self.assertEqual(self.run_step(self.result(), response(503, {})), "fail")
+        stale = (self.now - timedelta(minutes=5)).isoformat()
+        self.assertEqual(self.run_step(self.result(started=stale)), "fail")
+        self.saved["posts"] = []
+        self.assertEqual(self.run_step(self.result()), "fail")
 
-    def test_staleness_limit_applies_to_both_responses(self):
+    def test_bad_or_expired_verification(self):
         self.posts["verifiedAt"] = (self.now - timedelta(hours=48)).isoformat()
-        self.assertEqual(self.run_step(), "fail")
-        self.assertEqual(self.run_step(202, "deferred"), "fail")
+        self.assertEqual(self.run_step(self.result()), "fail")
+        self.assertEqual(self.run_step(self.result(202, "deferred")), "fail")
+        del self.posts["verifiedAt"]
+        self.assertEqual(self.run_step(self.result()), "fail")
 
     def test_bad_deadlines(self):
         for delta in (-1, 25):
             self.posts["retryAt"] = (self.now + timedelta(hours=delta)).timestamp() * 1000
-            self.assertEqual(self.run_step(), "fail")
+            self.assertEqual(self.run_step(self.result()), "fail")
 
     def test_unrelated_failures(self):
-        self.assertEqual(self.run_step(502), "fail")
-        self.assertEqual(self.run_step(raw=b"not JSON"), "fail")
-        self.assertEqual(self.run_step(503, "current"), "fail")
+        self.assertEqual(self.run_step(TimeoutError()), "fail")
+        self.assertEqual(self.run_step(self.result(502)), "fail")
+        self.assertEqual(self.run_step(response(503, b"not JSON")), "fail")
+        self.assertEqual(self.run_step(self.result(503, "current")), "fail")
         self.edition["status"] = "error"
-        self.assertEqual(self.run_step(), "fail")
+        self.assertEqual(self.run_step(self.result()), "fail")
 
-    def test_recovery(self):
+    def test_scheduled_run_reuses_recent_work(self):
+        self.assertEqual(self.run_step(self.result(), event="schedule"), "warn")
+        self.assertEqual(self.paths, [status_path, feed_path])
         self.posts = {"status": "ok", "verifiedAt": self.now.isoformat()}
-        self.assertEqual(self.run_step(200, "current"), "pass")
+        self.assertEqual(self.run_step(self.result(200, "current"), event="schedule"), "pass")
+        self.assertEqual(self.paths, [status_path])
+
+    def test_retry_is_due(self):
+        self.posts["retryAt"] = (self.now - timedelta(seconds=10)).timestamp() * 1000
+        before = self.result()
+        self.posts = {"status": "ok", "verifiedAt": self.now.isoformat()}
+        self.assertEqual(self.run_step(before, self.result(200, "current"), event="schedule"), "pass")
+        self.assertEqual(self.paths, [status_path, refresh_path])
+
+    def test_concurrent_refresh(self):
+        busy = self.result(200, "checking")
+        self.posts = {"status": "ok", "verifiedAt": self.now.isoformat()}
+        self.assertEqual(self.run_step(busy, self.result(200, "current")), "pass")
+        self.assertEqual(self.paths, [refresh_path, status_path])
+        self.assertEqual(self.run_step(*[busy] * 5), "fail")
