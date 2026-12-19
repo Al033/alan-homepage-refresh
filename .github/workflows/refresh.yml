@@ -2,7 +2,8 @@ name: Refresh homepage publications
 
 on:
   schedule:
-    - cron: '2-59/5 * * * *'
+    # Keep the newsletter moving during X cooldowns without polling every five minutes.
+    - cron: '17 * * * *'
   workflow_dispatch:
   push:
     branches: [main]
@@ -10,20 +11,76 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: homepage-publications
+  cancel-in-progress: false
+
 jobs:
   refresh:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Ask the homepage to check its public feeds
-        shell: bash
+      - name: Refresh and verify both publication feeds
+        shell: python3 {0}
         run: |
-          curl --fail-with-body --silent --show-error --max-time 90 \
-            --header 'Accept: application/json' \
-            https://alanboulhimez.com/api/refresh-publications \
-            | jq --compact-output --exit-status '
-                {state, checks}
-                | if (.state == "current" or .state == "deferred" or .state == "checking")
-                  then .
-                  else error("Homepage refresh failed: " + tojson)
-                  end'
+          import json
+          import re
+          from datetime import datetime, timedelta, timezone
+          from http.client import HTTPSConnection
+
+          def get(path, accept, timeout):
+              conn = HTTPSConnection("alanboulhimez.com", timeout=timeout)
+              try:
+                  conn.request("GET", path, headers={"Accept": accept, "User-Agent": "alan-homepage-refresh"})
+                  response = conn.getresponse()
+                  return response.status, response.read(1_000_000)
+              finally:
+                  conn.close()
+
+          def fail(reason):
+              raise SystemExit(f"::error::{reason}")
+
+          def verified_at(feed):
+              return datetime.fromisoformat(feed["verifiedAt"].replace("Z", "+00:00"))
+
+          # Read error bodies too. A 503 can describe a single throttled feed.
+          status, body = get("/api/refresh-publications", "application/json", 90)
+          print(f"Refresh HTTP {status}")
+          data = json.loads(body)
+          state = data["state"]
+          checks = data.get("checks") or {}
+          print(json.dumps({"state": state, "checks": checks}, separators=(",", ":")))
+
+          if status in (200, 202) and state == "checking" and not checks:
+              print("Another refresh is in progress.")
+              raise SystemExit(0)
+
+          posts, edition = checks["posts"], checks["edition"]
+          now = datetime.now(timezone.utc)
+          if edition["status"] != "ok" or not timedelta(0) <= now - verified_at(edition) < timedelta(hours=24):
+              fail("Newsletter refresh failed or its verification is stale.")
+
+          verified = verified_at(posts)
+          if status in (200, 202) and state in ("current", "deferred", "checking") and posts["status"] == "ok":
+              if not timedelta(0) <= now - verified < timedelta(hours=24):
+                  fail("X verification is stale or in the future.")
+              print("Both feeds have recent successful checks.")
+              raise SystemExit(0)
+
+          # Accept only the known provider cooldown, never a generic outage.
+          cooldown = (status == 503 and state == "retry") or (status in (200, 202) and state == "deferred")
+          if not cooldown or posts["status"] != "rate-limited":
+              fail("Unexpected homepage or X refresh failure.")
+          if not timedelta(0) <= now - verified < timedelta(hours=48):
+              fail("X has no valid verification within 48 hours.")
+          retry = datetime.fromtimestamp(posts["retryAt"] / 1000, tz=timezone.utc)
+          if not now < retry <= now + timedelta(hours=24):
+              fail("X cooldown is expired or exceeds one day.")
+
+          # During a cooldown, verify that a cached post is still public.
+          page_status, page = get("/", "text/html", 15)
+          link = rb"""href=["']https://x\.com/AlanBoulhimez/status/\d+["']"""
+          if page_status != 200 or not re.search(link, page, re.I):
+              fail("Homepage unavailable or missing a cached X post.")
+          print(f"::warning::X rate limited. Last verified {verified.isoformat()}. "
+                f"Retry after {retry.isoformat()}. Cached post and newsletter available.")
