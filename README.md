@@ -1,39 +1,41 @@
-# Homepage publication checks
+# Homepage publication sync
 
-The hourly Actions job checks the X posts and LinkedIn newsletter on
-[alanboulhimez.com](https://alanboulhimez.com). Visits can also trigger
-updates. The job reuses a recent check unless a retry is due.
+GitHub Actions checks [Alan’s homepage](https://alanboulhimez.com) every hour
+at minute 17 UTC, on relevant pushes to main and on manual runs. Scheduled
+runs can start late. An independent site process also checks the newsletter
+and a public syndication provider.
 
-## Confirm a post
+## How updates work
 
-The public `latest-post.json` records one verified original post. Update it
-only after checking the post on the author’s public profile. Use its exact
-canonical URL, UTC date, text and the time of the check in UTC. Omit private
-information and credentials. Keep the post ID in the URL as a string.
-Changing this file starts a check.
+The official X API reads only public posts by @AlanBoulhimez using the fixed
+author ID and a cursor from the saved feed. Replies and reposts are excluded.
+The workflow keeps the two newest original posts and the current LinkedIn
+newsletter. It conditionally saves changes using the live feed ETag, re-reads
+the result and verifies the actual links rendered on the public homepage.
 
-The workflow compares the actual saved post ID with this record for 48 hours.
-The record is independent of the provider's success flag. When a confirmed
-post is missing, the log shows both links. After 24 hours, an apparently
-successful provider that still returns an older post fails the check. The
-48-hour window prevents an old confirmation from permanently overriding a
-later deletion. A compatible site release is required to import the record.
-The GitHub job alone cannot modify the site's storage.
+Only the main-branch publishing step receives the repository secrets.
+HOMEPAGE_FEED_KEY must match the site's FEED_WRITE_TOKEN.
+HOMEPAGE_X_API_TOKEN is a dedicated app-only bearer token. Neither token
+belongs in this repository or the workflow logs. The job never follows
+redirects with credentials and does not have repository write permission.
 
-## Read a result
+The reader checks the free credit balance before each timeline call. It
+stops if paid credits are present, the balance cannot be verified, less than
+one dollar of free credit remains, or the UTC date reaches 26 September 2027.
+It cannot buy credits or change billing. The site can continue its own
+syndication checks after that. A new grant needs an explicit review.
 
-- A verified result requires both providers to report success for the same
-  refresh and a readable saved feed.
-- A warning identifies a provider cooldown or delayed publication.
-  The newsletter must still be verified. The site reports HTTP 503 when
-  verification reaches 24 hours. The workflow allows up to one additional day
-  only for a recognised delay with a valid retry time and saved content.
-- Storage errors, unrecognised failures and X verification ages of 48 hours
-  or more still fail the workflow.
+## Recovery
 
-View [refresh status](https://alanboulhimez.com/api/publication-refresh-status)
-and the [saved feed](https://alanboulhimez.com/api/home-feed) without causing
-a provider request. After the retry deadline, a manual run on main can request
-a fresh check. The site enforces the provider cooldown.
+A fresh owner-confirmed latest-post.json may bridge an outage for 48 hours.
+Only publish an original with a confirmed public URL, exact text, UTC date
+and UTC confirmation time. A rerun checks the live record on main before
+using this fallback. This fallback cannot discover new posts by itself.
 
-Run the offline checks with `python3 -m unittest discover -s tests`.
+View [site refresh status](https://alanboulhimez.com/api/publication-refresh-status)
+and [saved posts](https://alanboulhimez.com/api/home-feed). The site status
+covers its built-in providers only. GitHub logs separately report X API
+results and public-page checks. A failed publication or readback fails the
+run. Site-only rate limits with recent verified content carry a warning.
+
+Run offline tests with `python3 -B -m unittest discover -s tests`.

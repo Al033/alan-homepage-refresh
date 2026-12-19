@@ -7,13 +7,10 @@ import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from textwrap import dedent
 from unittest.mock import Mock, patch
 
-# Exercise the exact inline Python step without adding checkout or YAML dependencies.
-workflow = Path(__file__).resolve().parents[1] / ".github/workflows/refresh.yml"
-source = workflow.read_text().split("shell: python3 {0}", 1)[1].split("run: |\n", 1)[1]
-step = compile(dedent(source), str(workflow), "exec")
+workflow = Path(__file__).resolve().parents[1] / "refresh.py"
+step = compile(workflow.read_text(), str(workflow), "exec")
 status_path = "/api/publication-refresh-status"
 refresh_path = "/api/refresh-publications"
 feed_path = "/api/home-feed"
@@ -51,21 +48,19 @@ class RefreshTest(unittest.TestCase):
     def run_step(self, *responses, event="push", etag='"stored"'):
         output = io.StringIO()
         with patch("http.client.HTTPSConnection") as connect, patch("time.sleep"), \
-                patch.dict(os.environ, GITHUB_EVENT_NAME=event), redirect_stdout(output):
+                patch.dict(os.environ, GITHUB_EVENT_NAME=event, HOMEPAGE_FEED_KEY="", HOMEPAGE_X_API_TOKEN=""), \
+                patch.object(Path, "read_text", return_value=json.dumps(self.expected)), redirect_stdout(output):
             conn = connect.return_value
             site = iter([*responses, response(200, self.saved, etag)])
             def endpoint():
                 path = conn.request.call_args.args[1]
-                if path.endswith("/latest-post.json"):
-                    self.assertEqual(connect.call_args.args[0], "raw.githubusercontent.com")
-                    return response(200, self.expected)
                 item = next(site)
                 if isinstance(item, BaseException):
                     raise item
                 return item
             conn.getresponse.side_effect = endpoint
             try:
-                exec(step, {})
+                exec(step, {'__file__': str(workflow)})
             except SystemExit as exit_status:
                 if exit_status.code != 0:
                     return "fail"
